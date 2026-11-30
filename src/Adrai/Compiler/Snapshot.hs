@@ -46,6 +46,7 @@ import Adrai.Integrity
 import Adrai.Provenance
 import Adrai.Repository
 import Adrai.Types
+import qualified Control.Concurrent.Async as Async
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
@@ -203,25 +204,36 @@ analyzeRepositorySnapshotWithHistoryCounter attribution parseCount requestCount 
               <> map (nonblobDiagnostic CompilerPathDocumentOrigin Nothing) nonblobs
               <> validateManagedOperations uniqueDocuments
               <> graphDiagnostics
-      historyResult <- observeHistory attribution parseCount requestCount raw paths entries
-      case historyResult of
-        Left problem -> pure (Left problem)
-        Right (historyComplete, historyCommitsScanned, historyDiagnostics) -> do
-          basisResult <- withAttributionEitherPhase attribution BasisChecks (observeBasisDiagnostics raw uniqueDocuments)
-          pure $ do
-            basisDiagnostics <- basisResult
-            Right
-              ( assembleAnalysis
-                  raw
-                  entries
-                  nonblobs
-                  (currentDiagnostics <> historyDiagnostics <> basisDiagnostics)
-                  uniqueDocuments
-                  reduction
-                   conflicts
-                   historyComplete
-                   historyCommitsScanned
-               )
+          historyAction = observeHistory attribution parseCount requestCount raw paths entries
+          basisAction = withAttributionEitherPhase attribution BasisChecks (observeBasisDiagnostics raw uniqueDocuments)
+          repository = resolvedRepository (rawRepositorySnapshotRevision raw)
+          analyzeAfterHistory awaitBasis = do
+            historyResult <- historyAction
+            case historyResult of
+              Left problem -> pure (Left problem)
+              Right (historyComplete, historyCommitsScanned, historyDiagnostics) -> do
+                basisResult <- awaitBasis
+                pure $ do
+                  basisDiagnostics <- basisResult
+                  Right
+                    ( assembleAnalysis
+                        raw
+                        entries
+                        nonblobs
+                        (currentDiagnostics <> historyDiagnostics <> basisDiagnostics)
+                        uniqueDocuments
+                        reduction
+                        conflicts
+                        historyComplete
+                        historyCommitsScanned
+                    )
+      -- Basis checks use the pinned current documents, independently of the
+      -- history walk. Await them only after history succeeds, so history keeps
+      -- its error priority and withAsync cancels unneeded Git work on failure.
+      -- The opt-in attribution format still records nonoverlapping phases.
+      if repositoryUsesPinnedReadGit repository && not (attributionEnabled attribution)
+        then Async.withAsync basisAction (analyzeAfterHistory . Async.wait)
+        else analyzeAfterHistory basisAction
 
 assembleAnalysis :: RawRepositorySnapshotObservation -> [ManagedSnapshotEntry] -> [RepositoryTreeObservation] -> [CompilerDiagnostic] -> [ParsedManagedDocument] -> GraphReduction -> [AdrConflict] -> Bool -> Int -> AnalyzedRepositorySnapshot
 assembleAnalysis raw entries nonblobs diagnostics documents reduction conflicts historyComplete historyCommitsScanned =
