@@ -20,6 +20,7 @@ import Adrai.Format.Document
     sealManagedDocument,
   )
 import Adrai.Git (Repository, RevisionSpec (..), discoverRepository, gitOidText, systemGit)
+import qualified Adrai.GitTestSupport as GitFixture
 import Adrai.Integration.CLI hiding (parseCompareResults, parseHistory, parseSearchResults)
 import Adrai.Compiler (materializeCurrentSearch)
 import Adrai.History (CommitPlacementEvidence (..), LineLandingEvidence (..), PlacementEvidence (..), ReadSnapshot (..), RevisionIdentity (..))
@@ -263,8 +264,23 @@ testPinnedDecisionRead getSeed = testCase "pinned decision reads batch authority
       ]))
     gitSuccess repoPath ["add", "--", ".gitmodules"]
     gitSuccess repoPath ["commit", "-m", "remove the gitlink and configure submodule ignore"]
+    invalidSide <- headCommit repoPath
+    gitSuccess repoPath ["switch", "--detach", T.unpack pinned]
+    gitSuccess repoPath ["commit", "--allow-empty", "-m", "create a clean first parent"]
+    gitSuccess repoPath ["merge", "--no-ff", T.unpack invalidSide, "-m", "merge the cleaned invalid-history side"]
     hiddenTip <- headCommit repoPath
     assertReadError repoPath (readAt hiddenTip ["--repo-wide"]) "integrity_failure"
+
+    -- Cross the direct-replay edge budget in one fixture command. The
+    -- selected path must still see the invalid Gitlink in older history.
+    let largeBranch = "refs/heads/pinned-read-large-history"
+        noiseCommit parent = T.unlines
+          (["commit " <> largeBranch, "committer ADRAI Test <fixture@example.invalid> 1700000000 +0000", "data 5", "noise"]
+            <> parent <> [""])
+        largeHistory = noiseCommit ["from " <> hiddenTip] <> T.concat (replicate 1024 (noiseCommit [])) <> "done\n"
+    _ <- GitFixture.gitSuccess repoPath ["fast-import", "--quiet", "--done"] (encodeUtf8 largeHistory)
+    largeTip <- GitFixture.outputText <$> GitFixture.gitSuccess repoPath ["rev-parse", T.unpack largeBranch] BS.empty
+    assertReadError repoPath (readAt largeTip ["--repo-wide"]) "integrity_failure"
   where
     field name value = case value of
       Aeson.Object members -> KeyMap.lookup name members

@@ -280,6 +280,9 @@ includes `adr`, `record`, `body`, `status`, `replacement`, `applies_to`, and
 `matched_paths`. Bodies use the same text projection as collapsed `show`.
 The command reads local Git objects and validates reachable managed history
 without creating an index or hydrating placement.
+Full commit IDs use a shorter resolution path. On Windows, ADRAI can use the
+native executable of the same verified Git for Windows installation. Other
+Git installations continue through the normal executable selection.
 
 The default response contains the full result. With `--limit N`, each
 response includes `pagination` and sets `complete` when the last page has

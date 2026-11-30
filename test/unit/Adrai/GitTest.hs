@@ -15,6 +15,7 @@ import qualified Data.Text as Text
 import Numeric (showHex)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath ((</>))
+import System.Info (os)
 import System.IO.Temp (withSystemTempDirectory)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit ((@?=), assertBool, assertFailure, testCase)
@@ -67,7 +68,15 @@ tests =
         decodeGitPathOutput " C:/repo path \n" @?= Right " C:/repo path "
         assertBool "path requires LF" (isLeft (decodeGitPathOutput "C:/repo"))
         assertBool "path rejects multiple records" (isLeft (decodeGitPathOutput "C:/one\nC:/two\n"))
-        assertBool "path rejects invalid UTF-8" (isLeft (decodeGitPathOutput (BS.pack [0x80, 0x0a]))),
+        assertBool "path rejects invalid UTF-8" (isLeft (decodeGitPathOutput (BS.pack [0x80, 0x0a])))
+        let root = if os == "mingw32" then "C:/repo" else "/repo"
+            gitDir = root <> "/.git"
+            worktree = BS8.pack ("true\r\nfalse\r\n" <> gitDir <> "\r\n" <> gitDir <> "\r\n" <> root <> "\r\n")
+        decodePinnedDiscovery worktree @?= Right (gitDir, gitDir, root)
+        assertBool "batched discovery rejects extra records" (isLeft (decodePinnedDiscovery (worktree <> "\n")))
+        assertBool "batched discovery requires every field" (isLeft (decodePinnedDiscovery (BS8.pack ("true\nfalse\n" <> gitDir <> "\n" <> root <> "\n"))))
+        assertBool "batched discovery refuses relative paths" (isLeft (decodePinnedDiscovery (BS8.pack ("true\nfalse\n.git\n" <> gitDir <> "\n" <> root <> "\n"))))
+        assertBool "batched discovery refuses invalid layout" (isLeft (decodePinnedDiscovery ("true\r\ntrue\r\n" <> BS.drop 13 worktree))),
       testCase "tree protocol requires terminal NUL, strict metadata, and UTF-8 paths" $ do
         let valid = BS8.pack ("100644 blob " <> Text.unpack (gitOidText (oid 1)) <> "\tfile.txt\NUL")
             directory = BS8.pack ("040000 tree " <> Text.unpack (gitOidText (oid 2)) <> "\tmanaged.connection.md\NUL")

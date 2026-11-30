@@ -277,20 +277,22 @@ observeHistory attribution parseCount requestCount raw paths _targetEntries = do
   let revision = rawRepositorySnapshotRevision raw
       repository = resolvedRepository revision
       targetOid = resolvedCommitOid revision
-  shallowResult <- isShallowRepository repository
   graphResult <-
-    withAttributionEitherPhase attribution HistoryGraphEnumeration $ do
-      result <- reachableCommitGraphAt repository targetOid
-      case result of
-        Right nodes | attributionEnabled attribution -> do
-          recordAttributionCounter attribution CounterNodes (fromIntegral (length nodes))
-          recordAttributionCounter attribution CounterEdges (fromIntegral (sum (map (length . gitCommitNodeParents) nodes)))
-        _ -> pure ()
-      pure result
-  case (shallowResult, graphResult) of
-    (Left problem, _) -> pure (Left (RepositorySnapshotGitError problem))
-    (_, Left problem) -> pure (Left (RepositorySnapshotGitError problem))
-    (Right shallow, Right nodes) -> do
+    if repositoryUsesPinnedReadGit repository
+      then withAttributionEitherPhase attribution HistoryGraphEnumeration $ do
+        result <- observePinnedHistoryGraphAt repository targetOid
+        mapM_ (recordGraphCounts . snd) result
+        pure result
+      else do
+        shallow <- isShallowRepository repository
+        graph <- withAttributionEitherPhase attribution HistoryGraphEnumeration $ do
+          result <- reachableCommitGraphAt repository targetOid
+          mapM_ recordGraphCounts result
+          pure result
+        pure ((,) <$> shallow <*> graph)
+  case graphResult of
+    Left problem -> pure (Left (RepositorySnapshotGitError problem))
+    Right (shallow, nodes) -> do
       let targetPaths =
             Set.fromList
               (map (gitTreePath . repositoryTreeEntry) (rawRepositorySnapshotEntries raw))
@@ -311,6 +313,12 @@ observeHistory attribution parseCount requestCount raw paths _targetEntries = do
                 | shallow
               ]
         Right (not shallow, length nodes, coverageDiagnostics <> historyDiagnostics)
+  where
+    recordGraphCounts nodes
+      | attributionEnabled attribution = do
+          recordAttributionCounter attribution CounterNodes (fromIntegral (length nodes))
+          recordAttributionCounter attribution CounterEdges (fromIntegral (sum (map (length . gitCommitNodeParents) nodes)))
+      | otherwise = pure ()
 
 -- | Compact immutable state for one live parent tree.  Blob bytes never enter
 -- this state: Git object ids are byte-exact identities, while only the parsed

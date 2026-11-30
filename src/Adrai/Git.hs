@@ -36,6 +36,8 @@ module Adrai.Git
      gitCommitNodeParents,
      historyTreeDeltaBatchCount,
     reachableCommitGraphAt,
+    observePinnedHistoryGraphAt,
+    repositoryUsesPinnedReadGit,
     decodeGitCommitGraph,
     GitHistoryTreeDelta (..),
     GitTreeChange (..),
@@ -87,6 +89,7 @@ module Adrai.Git
     objectBatchRequestCount,
     decodeGitBoolean,
     decodeGitPathOutput,
+    decodePinnedDiscovery,
     decodeGitTreeOutput,
     decodeGitObjectInfoHeader,
     decodeGitBlobHeader,
@@ -126,11 +129,11 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word64)
-import System.Directory (canonicalizePath, doesDirectoryExist, getDirectoryContents)
+import System.Directory (canonicalizePath, doesDirectoryExist, doesFileExist, findExecutable, getDirectoryContents)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath (equalFilePath, takeDirectory)
-import System.IO (Handle, hClose, hFlush)
+import System.FilePath ((</>), equalFilePath, isAbsolute, takeDirectory)
+import System.IO (Handle, IOMode (ReadMode), hClose, hFlush, withBinaryFile)
 import System.IO.Error (ioeGetErrorString, isDoesNotExistError)
 import System.Info (os)
 import qualified System.Process as Process
@@ -439,6 +442,65 @@ pinnedReadOptions :: GitClient -> [String] -> [String]
 pinnedReadOptions (GitExecutable _ PinnedReadGit) options = options
 pinnedReadOptions (GitExecutable _ OrdinaryGit) _ = []
 
+usesPinnedReadGit :: GitClient -> Bool
+usesPinnedReadGit (GitExecutable _ policy) = policy == PinnedReadGit
+
+repositoryUsesPinnedReadGit :: Repository -> Bool
+repositoryUsesPinnedReadGit = usesPinnedReadGit . repositoryClient
+
+-- Only bypass the stock cmd launcher when its peer launcher and reported
+-- exec path identify the same Git for Windows installation. Absolute native
+-- invocation is supported by Git for Windows and needs no PATH changes.
+selectPinnedReadExecutable :: GitClient -> FilePath -> IO GitClient
+selectPinnedReadExecutable client input
+  | os /= "mingw32" = pure client
+  | otherwise = do
+      candidate <- try @IOException findNative
+      case candidate of
+        Right (Just (launcher, native, execPath)) -> do
+          observed <- runGit (GitExecutable launcher PinnedReadGit) input Map.empty "discover Git installation" ["--exec-path"] BS.empty
+          pure $ case observed of
+            Right probe
+              | processExitCode probe == ExitSuccess,
+                Right reported <- decodeGitPathOutput (processStdout probe),
+                equalFilePath reported execPath -> GitExecutable native PinnedReadGit
+            _ -> client
+        _ -> pure client
+  where
+    findNative = findExecutable "git" >>= \case
+      Just launcher | isAbsolute launcher -> do
+        actualLauncher <- canonicalizePath launcher
+        let root = takeDirectory (takeDirectory actualLauncher)
+            cmdLauncher = root </> "cmd" </> "git.exe"
+            binLauncher = root </> "bin" </> "git.exe"
+            native = root </> "mingw64" </> "bin" </> "git.exe"
+            execPath = root </> "mingw64" </> "libexec" </> "git-core"
+        if not (equalFilePath launcher actualLauncher && equalFilePath actualLauncher cmdLauncher)
+          then pure Nothing
+          else do
+            nativeExists <- doesFileExist native
+            execPathExists <- doesDirectoryExist execPath
+            if not (nativeExists && execPathExists)
+              then pure Nothing
+              else do
+                actualNative <- canonicalizePath native
+                actualExecPath <- canonicalizePath execPath
+                actualPeer <- canonicalizePath binLauncher
+                if not (equalFilePath native actualNative && equalFilePath execPath actualExecPath && equalFilePath binLauncher actualPeer)
+                  then pure Nothing
+                  else do
+                    cmdBytes <- readLauncher cmdLauncher
+                    peerBytes <- readLauncher binLauncher
+                    pure
+                      ( if BS.length cmdBytes <= launcherLimit && "MZ" `BS.isPrefixOf` cmdBytes && cmdBytes == peerBytes
+                          then Just (actualLauncher, actualNative, actualExecPath)
+                          else Nothing
+                      )
+      _ -> pure Nothing
+
+    launcherLimit = 512 * 1024
+    readLauncher path = withBinaryFile path ReadMode (\handle -> BS.hGet handle (launcherLimit + 1))
+
 gitEnvironment :: GitClient -> Map String String -> IO [(String, String)]
 gitEnvironment (GitExecutable _ policy) environment = do
   inheritedEnvironment <- getEnvironment
@@ -484,12 +546,12 @@ pinnedReadExcluded =
   ]
 
 runGit :: GitClient -> FilePath -> Map String String -> Text -> [String] -> ByteString -> IO (Either GitError GitProcessResult)
-runGit client@(GitClient executable) commandDirectory environment operation arguments stdinBytes = do
+runGit client@(GitClient executable) commandDirectory environment operation arguments stdinBytes = mask $ \restore -> do
   effectiveEnvironment <- gitEnvironment client environment
   spawned <- try @IOException (spawnGitProcess client commandDirectory (Just effectiveEnvironment) arguments)
   case spawned of
     Left _ -> pure (Left (GitExecutableUnavailable executable))
-    Right (stdinHandle, stdoutHandle, stderrHandle, stableHandle) -> mask $ \restore -> do
+    Right (stdinHandle, stdoutHandle, stderrHandle, stableHandle) -> do
       processWorker <- Async.async (Process.waitForProcess stableHandle)
       stdoutWorker <- Async.async (readHandleAll stdoutHandle)
       stderrWorker <- Async.async (drainBounded stderrHandle)
@@ -556,7 +618,59 @@ exitCodeNumber ExitSuccess = 0
 exitCodeNumber (ExitFailure value) = value
 
 discoverRepository :: GitClient -> FilePath -> IO (Either GitError Repository)
-discoverRepository client input = do
+discoverRepository client input
+  | usesPinnedReadGit client = do
+      selected <- selectPinnedReadExecutable client input
+      result <- discoverPinnedWorktree selected input
+      case result of
+        Left (GitExecutableUnavailable _) | selected /= client -> discoverPinnedWorktree client input
+        _ -> pure result
+  | otherwise = discoverRepositoryLegacy client input
+
+discoverPinnedWorktree :: GitClient -> FilePath -> IO (Either GitError Repository)
+discoverPinnedWorktree client input = do
+  let operation = "discover worktree and Git directories"
+  result <- runGit client input Map.empty operation
+    ["rev-parse", "--path-format=absolute", "--is-inside-work-tree", "--is-bare-repository", "--git-dir", "--git-common-dir", "--show-toplevel"] BS.empty
+  case result of
+    Left problem -> pure (Left problem)
+    Right response
+      -- A bare repository cannot report a top-level worktree; the existing
+      -- probes distinguish it from an invalid layout or unsupported response.
+      | processExitCode response /= ExitSuccess -> discoverRepositoryLegacy client input
+      | otherwise ->
+          case decodePinnedDiscovery (processStdout response) of
+            Left problem -> pure (Left (GitInvalidOutput operation problem))
+            Right (gitDir, commonDir, root) -> do
+              gitDirResult <- canonicalDiscoveryPath operation gitDir
+              commonDirResult <- canonicalDiscoveryPath operation commonDir
+              rootResult <- canonicalDiscoveryPath operation root
+              case (,,) <$> gitDirResult <*> commonDirResult <*> rootResult of
+                Left problem -> pure (Left problem)
+                Right (gitDirectory, commonDirectory, worktreeRoot) ->
+                  completeRepositoryDiscovery client gitDirectory commonDirectory (Just worktreeRoot)
+
+decodePinnedDiscovery :: ByteString -> Either GitProtocolError (FilePath, FilePath, FilePath)
+decodePinnedDiscovery raw =
+  case BS.split 10 raw of
+    [inside, bare, gitDir, commonDir, root, end] | BS.null end -> do
+      insideWorktree <- decodeGitBoolean (inside <> "\n")
+      bareRepository <- decodeGitBoolean (bare <> "\n")
+      gitDirectory <- absolutePath gitDir
+      commonDirectory <- absolutePath commonDir
+      worktreeRoot <- absolutePath root
+      if insideWorktree && not bareRepository
+        then Right (gitDirectory, commonDirectory, worktreeRoot)
+        else Left malformed
+    _ -> Left malformed
+  where
+    malformed = GitMalformedPathOutput (protocolSample raw)
+    absolutePath bytes = do
+      path <- decodeGitPathOutput (bytes <> "\n")
+      if isAbsolute path then Right path else Left malformed
+
+discoverRepositoryLegacy :: GitClient -> FilePath -> IO (Either GitError Repository)
+discoverRepositoryLegacy client input = do
   insideResult <- runGit client input Map.empty "discover inside-worktree" ["rev-parse", "--is-inside-work-tree"] BS.empty
   bareResult <- runGit client input Map.empty "discover bare" ["rev-parse", "--is-bare-repository"] BS.empty
   case (insideResult, bareResult) of
@@ -613,44 +727,48 @@ discoverDetails client input hasWorktree = do
       then fmap Just <$> pathProbe client input "discover worktree root" ["rev-parse", "--path-format=absolute", "--show-toplevel"]
       else pure (Right Nothing)
   case (gitDirResult, commonDirResult, rootResult) of
-    (Right gitDirectory, Right commonDirectory, Right maybeRoot) -> do
-      commonBareResult <-
-        runGit
-          client
-          commonDirectory
-          Map.empty
-          "discover common storage"
-          ["--git-dir", commonDirectory, "rev-parse", "--is-bare-repository"]
-          BS.empty
-      pure $ do
-        commonBareProbe <- commonBareResult
-        if processExitCode commonBareProbe /= ExitSuccess
-          then Left (commandFailure "discover common storage" commonBareProbe)
-          else do
-            commonBare <- first (GitInvalidOutput "discover common storage") (decodeGitBoolean (processStdout commonBareProbe))
-            let layout =
-                  case maybeRoot of
-                    Nothing -> BareRepository
-                    Just _
-                      | equalFilePath gitDirectory commonDirectory -> MainWorktree
-                      | otherwise -> LinkedWorktree
-                commandDirectory = maybe commonDirectory id maybeRoot
-            if layout == BareRepository && not commonBare
-              then Left (GitInvalidRepositoryLayout "direct bare repository reported a non-bare common directory")
-              else
-                Right
-                  Repository
-                    { repositoryClient = client,
-                      repositoryWorktreeRoot = maybeRoot,
-                      repositoryGitDir = gitDirectory,
-                      repositoryCommonDir = commonDirectory,
-                      repositoryLayout = layout,
-                      repositoryCommonIsBare = commonBare,
-                      repositoryCommandDirectory = commandDirectory
-                    }
+    (Right gitDirectory, Right commonDirectory, Right maybeRoot) ->
+      completeRepositoryDiscovery client gitDirectory commonDirectory maybeRoot
     (Left problem, _, _) -> pure (Left problem)
     (_, Left problem, _) -> pure (Left problem)
     (_, _, Left problem) -> pure (Left problem)
+
+completeRepositoryDiscovery :: GitClient -> FilePath -> FilePath -> Maybe FilePath -> IO (Either GitError Repository)
+completeRepositoryDiscovery client gitDirectory commonDirectory maybeRoot = do
+  commonBareResult <-
+    runGit
+      client
+      commonDirectory
+      Map.empty
+      "discover common storage"
+      ["--git-dir", commonDirectory, "rev-parse", "--is-bare-repository"]
+      BS.empty
+  pure $ do
+    commonBareProbe <- commonBareResult
+    if processExitCode commonBareProbe /= ExitSuccess
+      then Left (commandFailure "discover common storage" commonBareProbe)
+      else do
+        commonBare <- first (GitInvalidOutput "discover common storage") (decodeGitBoolean (processStdout commonBareProbe))
+        let layout =
+              case maybeRoot of
+                Nothing -> BareRepository
+                Just _
+                  | equalFilePath gitDirectory commonDirectory -> MainWorktree
+                  | otherwise -> LinkedWorktree
+            commandDirectory = maybe commonDirectory id maybeRoot
+        if layout == BareRepository && not commonBare
+          then Left (GitInvalidRepositoryLayout "direct bare repository reported a non-bare common directory")
+          else
+            Right
+              Repository
+                { repositoryClient = client,
+                  repositoryWorktreeRoot = maybeRoot,
+                  repositoryGitDir = gitDirectory,
+                  repositoryCommonDir = commonDirectory,
+                  repositoryLayout = layout,
+                  repositoryCommonIsBare = commonBare,
+                  repositoryCommandDirectory = commandDirectory
+                }
 
 pathProbe :: GitClient -> FilePath -> Text -> [String] -> IO (Either GitError FilePath)
 pathProbe client directory operation arguments = do
@@ -662,11 +780,14 @@ pathProbe client directory operation arguments = do
       | otherwise ->
           case decodeGitPathOutput (processStdout processResult) of
             Left problem -> pure (Left (GitInvalidOutput operation problem))
-            Right path -> do
-              exists <- doesDirectoryExist path
-              if exists
-                then Right <$> canonicalizePath path
-                else pure (Left (GitInvalidRepositoryLayout (operation <> " returned a missing directory")))
+            Right path -> canonicalDiscoveryPath operation path
+
+canonicalDiscoveryPath :: Text -> FilePath -> IO (Either GitError FilePath)
+canonicalDiscoveryPath operation path = do
+  exists <- doesDirectoryExist path
+  if exists
+    then Right <$> canonicalizePath path
+    else pure (Left (GitInvalidRepositoryLayout (operation <> " returned a missing directory")))
 
 decodeGitPathOutput :: ByteString -> Either GitProtocolError FilePath
 decodeGitPathOutput raw = do
@@ -693,7 +814,30 @@ stripRequiredLineEnding problem raw
   | otherwise = Left problem
 
 resolveRevision :: Repository -> RevisionSpec -> IO (Either GitError GitOid)
-resolveRevision repository spec = do
+resolveRevision repository spec
+  | repositoryUsesPinnedReadGit repository && isFullHex = do
+      result <- runRepository repository "resolve commit"
+        ["rev-parse", "--verify", "--end-of-options", Text.unpack (value <> "^{commit}")] BS.empty
+      case result of
+        Left problem -> pure (Left problem)
+        Right response
+          | processExitCode response == ExitSuccess ->
+              case parseSingleOid "resolve commit" (processStdout response) of
+                Left problem -> pure (Left problem)
+                Right commit | Text.length (gitOidText commit) == Text.length value -> pure (Right commit)
+                -- A SHA-1-sized input can be an abbreviation in a SHA-256
+                -- repository (or a hex-looking ref of another width).
+                Right _ -> resolveRevisionLegacy repository spec
+          -- Keep the old unknown-revision and non-commit distinction.
+          | otherwise -> resolveRevisionLegacy repository spec
+  | otherwise = resolveRevisionLegacy repository spec
+  where
+    value = revisionSpecText spec
+    isFullHex = Text.length value `elem` [40, 64] && Text.all asciiHex value
+    asciiHex c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+
+resolveRevisionLegacy :: Repository -> RevisionSpec -> IO (Either GitError GitOid)
+resolveRevisionLegacy repository spec = do
   objectProbe <- runRepository repository "resolve object" ["rev-parse", "--verify", "--end-of-options", Text.unpack (revisionSpecText spec)] BS.empty
   case objectProbe of
     Left problem -> pure (Left problem)
@@ -726,12 +870,32 @@ isShallowRepository repository = do
       else first (GitInvalidOutput "shallow repository") (decodeGitBoolean (processStdout processResult))
 
 reachableCommitGraphAt :: Repository -> GitOid -> IO (Either GitError [GitCommitNode])
-reachableCommitGraphAt repository target = do
+reachableCommitGraphAt = reachableCommitGraphWith []
+
+-- The complete walk ignores Git's mutable shallow boundary file and either
+-- reads the actual parents or reports missing objects. This makes it safe to
+-- overlap with the separate repository admission probe. Keep the established
+-- limited walk and its diagnostics when admission actually observes shallow.
+observePinnedHistoryGraphAt :: Repository -> GitOid -> IO (Either GitError (Bool, [GitCommitNode]))
+observePinnedHistoryGraphAt repository target = do
+  (shallow, fullGraph) <- Async.concurrently
+    (isShallowRepository repository)
+    (reachableCommitGraphWith completeHistoryOptions repository target)
+  case shallow of
+    Left problem -> pure (Left problem)
+    Right True -> fmap ((,) True) <$> reachableCommitGraphAt repository target
+    Right False -> pure (((,) False) <$> fullGraph)
+
+completeHistoryOptions :: [String]
+completeHistoryOptions = ["--shallow-file", ""]
+
+reachableCommitGraphWith :: [String] -> Repository -> GitOid -> IO (Either GitError [GitCommitNode])
+reachableCommitGraphWith options repository target = do
   result <-
     runRepository
       repository
       "reachable commit graph"
-      ["rev-list", "--topo-order", "--reverse", "--parents", Text.unpack (gitOidText target)]
+      (options <> ["rev-list", "--topo-order", "--reverse", "--parents", Text.unpack (gitOidText target)])
       BS.empty
   pure $ do
     processResult <- result
@@ -776,7 +940,8 @@ historyTreeDeltasAt repository allowPathSelection nodes configRoot roots =
         Right semanticNodes -> do
           let pathspecs = map (Text.unpack . repoPathText) (Map.keys (Map.fromList [(root, ()) | root <- roots]))
               arguments =
-                [ "--literal-pathspecs",
+                historyOptions
+                  <> [ "--literal-pathspecs",
                   "diff-tree",
                   "--stdin",
                   "--root",
@@ -796,6 +961,9 @@ historyTreeDeltasAt repository allowPathSelection nodes configRoot roots =
             selectedDeltas <- concat <$> sequence groupResults
             Right (restoreEmptyEdges nodes selectedDeltas)
   where
+    completePinnedHistory = allowPathSelection && repositoryUsesPinnedReadGit repository
+    historyOptions = if completePinnedHistory then completeHistoryOptions else []
+
     -- Path-limited rev-list with --full-history preserves commits selected by
     -- every original merge side.  It is used only as a set selector: all
     -- parent relationships below come from the original full graph, never the
@@ -805,20 +973,28 @@ historyTreeDeltasAt repository allowPathSelection nodes configRoot roots =
     -- the current path configuration alone.
     selectHistoryNodes
       | not allowPathSelection = pure (Right nodes)
+      | completePinnedHistory && sum (map (max 1 . length . gitCommitNodeParents) nodes) <= directHistoryEdgeLimit = pure (Right nodes)
       | otherwise = do
           configResult <- historyPathRelevantNodes repository nodes [configRoot]
-          semanticResult <- historyPathRelevantNodes repository nodes roots
-          pure $ do
-            configNodes <- configResult
-            semanticNodes <- semanticResult
-            let configChangedAfterRoot = any (not . null . gitCommitNodeParents) configNodes
+          case configResult of
+            Left problem | completePinnedHistory -> pure (Left problem)
+            Right configNodes | completePinnedHistory && configChangedAfterRoot configNodes -> pure (Right nodes)
+            _ -> do
+              semanticResult <- historyPathRelevantNodes repository nodes roots
+              pure $ do
+                configNodes <- configResult
+                semanticNodes <- semanticResult
                 -- A merge may be tree-identical to one parent while differing
-                -- from another at a semantic root.  rev-list's dense path
+                -- from another at a semantic root. rev-list's dense path
                 -- selection may omit that merge, so preserve every merge for
                 -- the original per-parent diff check.
-                selectedOids = Set.fromList (map gitCommitNodeOid semanticNodes <> [gitCommitNodeOid node | node <- nodes, length (gitCommitNodeParents node) > 1])
-                semanticSelected = if configChangedAfterRoot then nodes else [node | node <- nodes, gitCommitNodeOid node `Set.member` selectedOids]
-            Right semanticSelected
+                let selectedOids = Set.fromList (map gitCommitNodeOid semanticNodes <> [gitCommitNodeOid node | node <- nodes, length (gitCommitNodeParents node) > 1])
+                Right (if configChangedAfterRoot configNodes then nodes else [node | node <- nodes, gitCommitNodeOid node `Set.member` selectedOids])
+
+    configChangedAfterRoot = any (not . null . gitCommitNodeParents)
+    -- Avoid two selection walks for modest histories. Above the edge budget,
+    -- keep the established selector and its conservative config fallback.
+    directHistoryEdgeLimit = 1024
 
     -- A two-object stdin line asks Git to compare exactly that original edge.
     -- Keep each parent ordinal in its own bounded process: Git coalesces
@@ -850,7 +1026,8 @@ historyPathRelevantNodes repository nodes roots = do
   let target = gitCommitNodeOid (last nodes)
       pathspecs = map (Text.unpack . repoPathText) (Map.keys (Map.fromList [(root, ()) | root <- roots]))
       arguments =
-        [ "--literal-pathspecs",
+        pinnedReadOptions (repositoryClient repository) completeHistoryOptions
+          <> [ "--literal-pathspecs",
           "rev-list",
           "--full-history",
           "--topo-order"
@@ -1070,17 +1247,25 @@ runRepositoryWithEnvironment repository environment =
 -- | Git 2.31 can lazily fetch missing objects without a portable opt-out.
 -- Admit object reads only after excluding promisor configuration and packs.
 rejectPromisorRepository :: Text -> Repository -> IO (Either Text ())
-rejectPromisorRepository purpose repository = do
-  config <- runRepository repository (purpose <> " promisor configuration")
-    ["config", "--includes", "--null", "--name-only", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"] BS.empty
-  case config of
-    Left err -> pure (Left (unavailable "promisor configuration" <> ": " <> Text.pack (show err)))
-    Right result
-      | processExitCode result == ExitFailure 1 && BS.null (processStdout result) -> checkMarkers
-      | processExitCode result == ExitSuccess -> pure (Left (purpose <> " is unavailable for partial-clone or promisor repositories"))
-      | otherwise -> pure (Left (unavailable "promisor configuration"))
+rejectPromisorRepository purpose repository
+  | repositoryUsesPinnedReadGit repository = do
+      -- Configuration and pack inventory are independent observations. Both
+      -- must complete before object acquisition, with config errors taking
+      -- the same precedence as for the sequential preview admission.
+      (config, markers) <- Async.concurrently checkConfig checkMarkers
+      pure (config >> markers)
+  | otherwise = checkConfig >>= either (pure . Left) (const checkMarkers)
   where
     unavailable subject = "cannot inspect " <> purpose <> " " <> subject
+    checkConfig = do
+      config <- runRepository repository (purpose <> " promisor configuration")
+        ["config", "--includes", "--null", "--name-only", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"] BS.empty
+      pure $ case config of
+        Left err -> Left (unavailable "promisor configuration" <> ": " <> Text.pack (show err))
+        Right result
+          | processExitCode result == ExitFailure 1 && BS.null (processStdout result) -> Right ()
+          | processExitCode result == ExitSuccess -> Left (purpose <> " is unavailable for partial-clone or promisor repositories")
+          | otherwise -> Left (unavailable "promisor configuration")
     checkMarkers = do
       resolved <- runRepository repository (purpose <> " object directory") ["rev-parse", "--path-format=absolute", "--git-path", "objects/pack"] BS.empty
       case resolved of
