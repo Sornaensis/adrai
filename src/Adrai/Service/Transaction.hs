@@ -65,6 +65,7 @@ import Adrai.Git
     gitOidText,
     runRepository,
     runRepositoryWithEnvironment,
+    rejectPromisorRepository,
     GitProcessResult (..),
      repositoryCommonDir,
      repositoryGitDir,
@@ -111,7 +112,6 @@ import qualified Data.Set as Set
 
 import Control.Exception
   ( Exception,
-    IOException,
     SomeException,
     SomeAsyncException,
      fromException,
@@ -125,7 +125,6 @@ import Control.Exception
 import System.Exit (ExitCode (ExitSuccess, ExitFailure))
 import Control.Monad (when, void, unless, forM, forM_, filterM)
 import Data.Char (toLower)
-import Data.List (isSuffixOf)
 import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
@@ -151,7 +150,6 @@ import System.FilePath
     takeDirectory,
   )
 import System.IO (hClose, openTempFile)
-import System.IO.Error (isDoesNotExistError)
 
 -- ---------------------------------------------------------------------------
 -- Data types
@@ -280,42 +278,8 @@ observeTransactionBasis repository = do
               Right res | processExitCode res == ExitFailure 1 -> Right (ExpectedRepositoryBasis nullOid state)
               _ -> Left (Stage3ValidateState "HEAD cannot be resolved and is not an unborn branch")
 
--- Git 2.31 has no portable per-child no-lazy-fetch switch. Refuse promisor
--- repositories before resolving any object, including on every revalidation.
--- Config values are deliberately irrelevant: key presence is conservative.
 rejectPreviewPromisor :: Repository -> IO (Either TransactionError ())
-rejectPreviewPromisor repository = do
-  config <- runRepository repository "preview promisor configuration"
-    ["config", "--includes", "--null", "--name-only", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"] BS.empty
-  case config of
-    Left err -> pure (Left (Stage3ValidateState ("cannot inspect preview promisor configuration: " <> T.pack (show err))))
-    Right res | processExitCode res == ExitFailure 1 && BS.null (processStdout res) -> checkMarkers
-    Right res | processExitCode res == ExitSuccess -> pure (Left (Stage3ValidateState "preview is unavailable for partial-clone or promisor repositories"))
-    Right _ -> pure (Left (Stage3ValidateState "cannot inspect preview promisor configuration"))
-  where
-    checkMarkers = do
-      resolved <- runRepository repository "preview object directory" ["rev-parse", "--path-format=absolute", "--git-path", "objects/pack"] BS.empty
-      case resolved of
-        Left err -> pure (Left (Stage3ValidateState (T.pack (show err))))
-        Right res | processExitCode res /= ExitSuccess -> pure (Left (Stage3ValidateState "cannot inspect preview object directory"))
-        Right res -> case TE.decodeUtf8' (processStdout res) of
-          Left _ -> pure (Left (Stage3ValidateState "invalid preview object directory"))
-          Right raw -> do
-            let path = T.unpack (T.dropWhileEnd (`elem` ['\r', '\n']) raw)
-            if null path || '\n' `elem` path || '\r' `elem` path
-              then pure (Left (Stage3ValidateState "invalid preview object directory"))
-              else do
-                inventory <- try @IOException (getDirectoryContents path) >>= \case
-                  Left err | isDoesNotExistError err -> do
-                    parent <- try @IOException (getDirectoryContents (takeDirectory path))
-                    pure $ case parent of
-                      Right names | "pack" `notElem` names -> Right []
-                      _ -> Left err
-                  result -> pure result
-                pure $ case inventory of
-                  Left err -> Left (Stage3ValidateState ("cannot inspect preview promisor packs: " <> T.pack (show err)))
-                  Right names | any (".promisor" `isSuffixOf`) names -> Left (Stage3ValidateState "preview is unavailable for promisor object packs")
-                              | otherwise -> Right ()
+rejectPreviewPromisor = fmap (first Stage3ValidateState) . rejectPromisorRepository "preview"
 
 validateBootstrapDestinations :: Repository -> TransactionConfig -> IO (Either TransactionError ())
 validateBootstrapDestinations repository config = case validateGeneratedPaths config of

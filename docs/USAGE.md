@@ -1,15 +1,13 @@
 # Usage
 
-ADRAI operates on an existing Git repository. Run `adrai --help` to see all 17 commands grouped by purpose. Pass `--repo PATH` before the command to target a repository other than the current directory (for example, `adrai --repo ../project show ADR_ID`). `web` must run in its worktree and rejects an explicit `--repo`.
+ADRAI operates on an existing Git repository. Run `adrai --help` to see the commands grouped by purpose. Pass `--repo PATH` before the command to target a repository other than the current directory (for example, `adrai --repo ../project show ADR_ID`). `web` must run in its worktree and rejects an explicit `--repo`.
 
 Run `adrai init` before using operational commands. `init` and its preview are
-exempt from the enablement check. Without a regular `.adrai.toml` file committed
-at the selected repository's current `HEAD`, all other operational commands,
-including previews, exit with code 2 and print `adrai not enabled here` to
-stderr, including with `--json`. Untracked or staged
-configuration does not enable ADRAI. A local deletion of committed configuration
-or an `--at` historical revision does not change enablement. Help, completion,
-and argument errors remain available before initialization.
+exempt from the enablement check. `decisions` uses the regular `.adrai.toml`
+committed at its pinned revision. Other commands check the selected repository's
+current `HEAD` and exit with code 2 and `adrai not enabled here` on stderr when
+committed configuration is absent. Enablement reads committed bytes. Help,
+completion, and argument errors remain available before initialization.
 
 ## Quick start
 
@@ -65,6 +63,7 @@ Use the identifier printed by `create` in place of `ADR_ID`. `init`, `create`, `
 | `show` | Display one collapsed or exploded ADR. |
 | `history` | Display operation history, optionally filtered by ADR or actor. |
 | `search` | Search ADRs with FTS, vector, or hybrid retrieval, or list non-obsolete ADRs with no query. |
+| `decisions` | Read applicable ADR IDs, current record IDs, lifecycle states and bodies at one pinned revision. |
 | `domains [DOMAIN]` | Browse top-level domains or immediate children with recursive distinct ADR counts; `--tree` draws every level. |
 | `relevant` | Rank ADRs against the current worktree file, including untracked files; use `--at REVISION` for committed bytes. |
 | `compare` | Compare two immutable revisions. |
@@ -260,6 +259,38 @@ the middle pane when the repository settles.
 If event generation is exhausted, the explorer preserves its visible snapshots
 and draft but stops freshness-dependent work. Restart the web server and open
 its new bootstrap URL before resuming edits.
+
+## Revision-pinned decision reads
+
+```console
+adrai decisions --at REVISION --repo-wide
+adrai decisions --at REVISION --file src/Storage.hs --file test/StorageTest.hs
+```
+
+`decisions` requires `--at` and one scope selector. `--repo-wide` matches the
+canonical `**` applicability pattern. Repeat `--file` to select the union of
+ADRs applicable to concrete repository-relative paths. The result includes each
+ADR once and reports its matching paths. Resolved empty applicability matches
+neither selector. By default the read includes active ADRs. Add
+`--include-obsolete` to include obsolete ADRs and any replacement IDs.
+
+The JSON response (`adrai/decision-read/v1`) gives the resolved commit as
+`as_of`, the canonical `scope`, and `decisions` ordered by ADR ID. Each row
+includes `adr`, `record`, `body`, `status`, `replacement`, `applies_to`, and
+`matched_paths`. Bodies use the same text projection as collapsed `show`.
+The command reads local Git objects and validates reachable managed history
+without creating an index or hydrating placement.
+
+The default response contains the full result. With `--limit N`, each
+response includes `pagination` and sets `complete` when the last page has
+been returned. When more rows remain, use the `next` object's full commit
+OID, canonical scope, visibility, limit and page for the next call. The entire
+scoped result is validated before returning any page.
+
+Operational errors leave stdout empty and write `adrai/decision-read-error/v1`
+JSON to stderr. A semantic conflict on a potentially applicable ADR exits 3.
+Unavailable, incomplete or invalid authoritative inputs exit 2. The command
+requires complete local history and refuses promisor repositories.
 
 ## Exit status
 

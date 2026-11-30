@@ -46,6 +46,12 @@ import Adrai.Retrieval (SearchDocument (..), SearchMaterialization (..))
 import Adrai.Relevance (RelevanceScopeMatch (RelevanceScopeExact))
 import Adrai.SearchVectorCorpus (buildSearchVectorCorpus)
 import Adrai.Scope (ScopeMatchEvidence (..), ScopeSpecificity (ScopePath), mkScopePattern)
+import Adrai.Service.DecisionRead
+  ( DecisionReadFailure (..),
+    DecisionReadRequest (..),
+    DecisionReadScope (..),
+    runDecisionRead,
+  )
 import Adrai.TextEmbedding (TextEmbeddingConfig (..), EmbeddingPreparation (..), EmbeddingPreparationStatus (..))
 import Adrai.TextEmbeddingTest (withTei, Behavior (..))
 import Adrai.Service.Query
@@ -92,9 +98,11 @@ import Control.Concurrent (newEmptyMVar, putMVar, takeMVar, throwTo)
 import qualified Control.Concurrent.Async as Async
 import Control.Exception (AsyncException (ThreadKilled), SomeAsyncException, SomeException, bracket, fromException, throwIO, try)
 import Data.Bifunctor (first)
+import Data.Char (toUpper)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as LBS
 import Data.List (find, sort, sortOn)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import qualified Data.Aeson.KeyMap as KeyMap
 import qualified Data.Aeson as Aeson
@@ -104,7 +112,8 @@ import Data.Text (Text, strip)
 import qualified Data.Text as T
 import Data.Text.Encoding (decodeUtf8, encodeUtf8)
 import Data.Time.Clock (UTCTime)
-import System.Directory (createDirectoryIfMissing, doesFileExist, getFileSize, getModificationTime, removeFile, renameFile)
+import System.Directory (createDirectoryIfMissing, doesFileExist, getFileSize, getModificationTime, getPermissions, removeFile, renameFile, setPermissions)
+import qualified System.Directory as Directory
 import Database.SQLite.Simple (Connection, Only (..), close, execute_, open, query, query_, withTransaction)
 import System.FilePath (takeDirectory, (</>))
 import System.Environment (getEnvironment, lookupEnv)
@@ -143,8 +152,136 @@ tests =
       [ testExactCacheQueryHooks getSeed,
         testRelevantDiagnostics getSeed,
         testDomainsArchive getSeed,
-        testExactCacheAcquisitionCancellation getSeed
+        testExactCacheAcquisitionCancellation getSeed,
+        testPinnedDecisionRead getSeed
       ]
+
+testPinnedDecisionRead :: IO (RepositorySeed ExactQuerySeed) -> TestTree
+testPinnedDecisionRead getSeed = testCase "pinned decision reads batch authority without Git or cache writes" $ do
+  seed <- getSeed
+  withPrivateRepositorySeed seed $ \payload repoPath -> do
+    created <- createAdr repoPath "Repository policy" "Applies everywhere" "Use pinned decisions. 日本語 🧭" ["platform"] ["**"]
+    globalAdr <- case field "adr" created of
+      Just (Aeson.String value) -> pure value
+      other -> fail ("missing created ADR ID: " <> show other)
+    let localAdr = fixtureId 'A' '1'
+        sourcePath = exactQuerySeedSourceRelativePath payload
+        fileArgs = ["--file", sourcePath, "--file", "docs/guide.md", "--file", sourcePath]
+    pinned <- headCommit repoPath
+    _ <- adraiJsonOrThrow repoPath ["compile", "--at", T.unpack pinned, "--json"]
+    legacy <- adraiJsonOrThrow repoPath ["show", T.unpack globalAdr, "--at", T.unpack pinned, "--json"]
+    _ <- adraiJsonOrThrow repoPath
+      ["obsolete", T.unpack globalAdr, "--replacement", T.unpack localAdr, "--reason", "Use the current local ADR", "--actor", "human:test", "--json"]
+    obsolete <- headCommit repoPath
+    let readAt revision options = "decisions" : "--at" : T.unpack revision : options
+    defaultVisible <- adraiJsonOrThrow repoPath (readAt obsolete ["--repo-wide"])
+    decisionRows defaultVisible >>= (@?= [])
+    allStates <- adraiJsonOrThrow repoPath (readAt obsolete ["--repo-wide", "--include-obsolete"])
+    retired <- oneDecision allStates
+    field "status" retired @?= Just (Aeson.String "obsolete")
+    field "replacement" retired @?= Just (Aeson.String localAdr)
+
+    gitSuccess repoPath ["rm", "--", ".adrai.toml"]
+    gitSuccess repoPath ["commit", "-m", "remove current enablement after pinned revision"]
+    current <- headCommit repoPath
+    assertReadError repoPath (readAt current ["--repo-wide"]) "not_enabled_at_revision"
+    gitSuccess repoPath ["replace", T.unpack pinned, T.unpack obsolete]
+    repository <- requireRight "discover pinned repository" =<< discoverRepository systemGit repoPath
+    pinnedOid <- requireRight "parse pinned commit" (mkGitOid pinned)
+    pinnedArchive <- maybe (fail "missing pinned cache path") pure (exactCacheArchivePath repository pinnedOid)
+    selected <- lookupEnv "ADRAI_EXE" >>= requireExecutable . maybe "adrai" id
+    inherited <- getEnvironment
+    let monitorHook = repoPath </> ".git" </> "fixture-fsmonitor"
+        monitorMarker = repoPath </> "unwanted-fsmonitor"
+        slash character = if character == '\\' then '/' else character
+        monitorMarkerQuoted = "'" <> T.replace "'" "'\\''" (T.pack (map slash monitorMarker)) <> "'"
+        unwantedPaths = map (repoPath </>) ["unwanted.trace2.jsonl", "unwanted.stdout", "unwanted.stderr", "unwanted.stdin", "unwanted.index"]
+        overrides = zip ["GIT_TRACE2_EVENT", "GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR", "GIT_REDIRECT_STDIN", "GIT_INDEX_FILE"] (map (map slash) unwantedPaths)
+        environment = overrides <> filter ((`notElem` map fst overrides) . map toUpper . fst) inherited
+    BS.writeFile monitorHook (encodeUtf8 ("#!/bin/sh\n: > " <> monitorMarkerQuoted <> "\n"))
+    hookPermissions <- getPermissions monitorHook
+    setPermissions monitorHook hookPermissions {Directory.executable = True}
+    gitSuccess repoPath ["config", "core.fsmonitor", map slash monitorHook]
+    refsBefore <- gitStdout repoPath ["show-ref", "--head"]
+    configBefore <- BS.readFile (repoPath </> ".git" </> "config")
+    archiveBefore <- BS.readFile pinnedArchive
+    modifiedBefore <- getModificationTime pinnedArchive
+    sidecarsBefore <- cacheSidecarMetadata pinnedArchive
+    let traceRun args = do
+          (code, output, errors) <- readProcess (setEnv environment (proc selected (adraiTestArgs repoPath args)))
+          code @?= ExitSuccess
+          errors @?= ""
+          requireRight "pinned CLI JSON" (Aeson.eitherDecode output)
+    batch <- traceRun (readAt pinned fileArgs)
+    field "as_of" batch @?= Just (Aeson.String pinned)
+    field "complete" batch @?= Just (Aeson.Bool True)
+    (field "scope" batch >>= field "paths") @?= Just (Aeson.toJSON ["docs/guide.md", sourcePath])
+    rows <- decisionRows batch
+    map (field "adr") rows @?= map (Just . Aeson.String) (sort [globalAdr, localAdr])
+    case find ((== Just (Aeson.String globalAdr)) . field "adr") rows of
+      Nothing -> assertFailure "full batch omitted the repo-wide ADR"
+      Just row -> do
+        mapM_ (\key -> field key row @?= field key legacy) ["adr", "record", "body", "status", "applies_to"]
+        field "matched_paths" row @?= Just (Aeson.toJSON ["docs/guide.md", sourcePath])
+
+    firstPage <- traceRun (readAt pinned (fileArgs <> ["--limit", "1"]))
+    field "complete" firstPage @?= Just (Aeson.Bool False)
+    (field "next" firstPage >>= field "at") @?= Just (Aeson.String pinned)
+    (field "next" firstPage >>= field "page") @?= Just (Aeson.Number 2)
+    lastPage <- traceRun (readAt pinned (fileArgs <> ["--page", "2", "--limit", "1"]))
+    field "complete" lastPage @?= Just (Aeson.Bool True)
+    field "next" lastPage @?= Just Aeson.Null
+    paged <- (<>) <$> decisionRows firstPage <*> decisionRows lastPage
+    paged @?= rows
+    gitStdout repoPath ["show-ref", "--head"] >>= (@?= refsBefore)
+    BS.readFile (repoPath </> ".git" </> "config") >>= (@?= configBefore)
+    BS.readFile pinnedArchive >>= (@?= archiveBefore)
+    getModificationTime pinnedArchive >>= (@?= modifiedBefore)
+    cacheSidecarMetadata pinnedArchive >>= (@?= sidecarsBefore)
+    mapM_ (\path -> doesFileExist path >>= (@?= False)) (monitorMarker : unwantedPaths)
+    gitSuccess repoPath ["config", "--unset", "core.fsmonitor"]
+
+    gitSuccess repoPath ["config", "remote.origin.promisor", "true"]
+    assertReadError repoPath (readAt "must-not-resolve" ["--repo-wide"]) "authority_unavailable"
+    gitSuccess repoPath ["config", "--unset", "remote.origin.promisor"]
+    let shallowFile = repoPath </> ".git" </> "shallow"
+    BS.writeFile shallowFile (encodeUtf8 (pinned <> "\n"))
+    assertReadError repoPath (readAt pinned ["--repo-wide"]) "incomplete_history"
+    removeFile shallowFile
+
+    gitSuccess repoPath ["replace", "-d", T.unpack pinned]
+    gitSuccess repoPath ["switch", "--detach", T.unpack pinned]
+    let gitlinkPath = "architecture/adrai/decisions/hidden.decision.md"
+    gitSuccess repoPath ["update-index", "--add", "--cacheinfo", "160000," <> T.unpack pinned <> "," <> gitlinkPath]
+    gitSuccess repoPath ["commit", "-m", "record an invalid historical managed gitlink"]
+    gitSuccess repoPath ["update-index", "--force-remove", "--", gitlinkPath]
+    BS.writeFile (repoPath </> ".gitmodules") (encodeUtf8 (T.unlines
+      [ "[submodule \"hidden\"]",
+        "path = " <> T.pack gitlinkPath,
+        "url = .",
+        "ignore = all"
+      ]))
+    gitSuccess repoPath ["add", "--", ".gitmodules"]
+    gitSuccess repoPath ["commit", "-m", "remove the gitlink and configure submodule ignore"]
+    hiddenTip <- headCommit repoPath
+    assertReadError repoPath (readAt hiddenTip ["--repo-wide"]) "integrity_failure"
+  where
+    field name value = case value of
+      Aeson.Object members -> KeyMap.lookup name members
+      _ -> Nothing
+    decisionRows value =
+      case field "decisions" value of
+        Just (Aeson.Array rows) -> pure (foldr (:) [] rows)
+        other -> fail ("missing decisions array: " <> show other)
+    oneDecision value = decisionRows value >>= \case
+      [row] -> pure row
+      other -> fail ("expected one decision: " <> show other)
+    assertReadError repoPath args expected = do
+      (code, output, errors) <- spawnAdrai repoPath args
+      code @?= ExitFailure 2
+      output @?= ""
+      failure <- requireRight "pinned CLI error JSON" (Aeson.eitherDecode errors)
+      (field "error" failure >>= field "code") @?= Just (Aeson.String expected)
 
 testDomainsArchive :: IO (RepositorySeed ExactQuerySeed) -> TestTree
 testDomainsArchive getSeed = testCase "domain trees reuse exact snapshots and preserve cold integrity gates" $ do
@@ -167,6 +304,11 @@ testDomainsArchive getSeed = testCase "domain trees reuse exact snapshots and pr
     right <- requireRight "right domain fork" (member '9' ["platform.right"] "expand" [])
     commitFixtureFiles repoPath [left, right] "retain competing valid domain assignments"
     current <- headCommit repoPath
+    sourcePath <- requireRight "pinned conflict scope" (mkRepoPath (T.pack (exactQuerySeedSourceRelativePath payload)))
+    batch <- runDecisionRead repoPath (DecisionReadRequest current (DecisionReadFiles (sourcePath :| [])) False Nothing)
+    case batch of
+      Left (DecisionReadConflict _) -> pure ()
+      other -> assertFailure ("pinned batch accepted a scoped domain conflict: " <> show other)
     currentOid <- requireRight "domain fork revision" (mkGitOid current)
     archive <- maybe (fail "domain archive path missing") pure (exactCacheArchivePath repository currentOid)
     events <- newIORef ([] :: [Text])

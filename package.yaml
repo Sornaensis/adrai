@@ -113,6 +113,7 @@ library:
     - Adrai.Service
     - Adrai.Service.Mutation
     - Adrai.Service.Compilation
+    - Adrai.Service.DecisionRead
     - Adrai.Service.PostCommitIndex
     - Adrai.Service.Query
     - Adrai.Service.Transaction

@@ -1,6 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE StrictData #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RankNTypes #-}
 
 -- | Read-only, byte-exact Git observation.
@@ -9,8 +10,9 @@
 -- deliberately knows nothing about ADRAI documents, graph reduction, caches,
 -- or SQLite: it reports repository facts and object bytes only.
 module Adrai.Git
-  ( GitClient (..),
+  ( GitClient (GitClient),
     systemGit,
+    pinnedReadGit,
     gitClient,
     TerminationWaitPhase (..),
     TerminationWaitResult (..),
@@ -93,6 +95,7 @@ module Adrai.Git
     validateObjectInfoBatchTrailing,
     runRepository,
     runRepositoryWithEnvironment,
+    rejectPromisorRepository,
     GitOid(..),
     gitOidText,
     OverlayFingerprint,
@@ -112,7 +115,7 @@ import Data.Bifunctor (first)
 import qualified Data.ByteString as BS
 import Data.ByteString (ByteString)
 import qualified Data.ByteString.Char8 as BS8
-import Data.List (sortOn)
+import Data.List (isSuffixOf, sortOn)
 import Data.Char (toUpper)
 import qualified Data.Map.Strict as Map
 import Data.Map.Strict (Map)
@@ -123,19 +126,33 @@ import qualified Data.Text as Text
 import qualified Data.Text.Encoding as TextEncoding
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Word (Word64)
-import System.Directory (canonicalizePath, doesDirectoryExist)
+import System.Directory (canonicalizePath, doesDirectoryExist, getDirectoryContents)
 import System.Environment (getEnvironment)
 import System.Exit (ExitCode (..))
-import System.FilePath (equalFilePath)
+import System.FilePath (equalFilePath, takeDirectory)
 import System.IO (Handle, hClose, hFlush)
-import System.IO.Error (ioeGetErrorString)
+import System.IO.Error (ioeGetErrorString, isDoesNotExistError)
 import System.Info (os)
 import qualified System.Process as Process
 import System.Process (CreateProcess (env, std_err, std_in, std_out), ProcessHandle, StdStream (CreatePipe))
 import Text.Read (readMaybe)
 
-newtype GitClient = GitClient FilePath
-  deriving (Eq, Show)
+data GitClient = GitExecutable FilePath GitInvocationPolicy
+  deriving (Eq)
+
+data GitInvocationPolicy = OrdinaryGit | PinnedReadGit
+  deriving (Eq)
+
+pattern GitClient :: FilePath -> GitClient
+pattern GitClient executable <- GitExecutable executable _
+  where
+    GitClient executable = GitExecutable executable OrdinaryGit
+
+{-# COMPLETE GitClient #-}
+
+instance Show GitClient where
+  showsPrec precedence (GitClient executable) =
+    showParen (precedence > 10) (showString "GitClient " . showsPrec 11 executable)
 
 data TerminationWaitPhase = BeforeTermination | AfterTerminationSuccess | AfterTerminationError
   deriving (Eq, Show)
@@ -234,6 +251,9 @@ terminateCapturedProcess handle = do
 
 systemGit :: GitClient
 systemGit = GitClient "git"
+
+pinnedReadGit :: GitClient
+pinnedReadGit = GitExecutable "git" PinnedReadGit
 
 gitClient :: FilePath -> Either GitError GitClient
 gitClient executable
@@ -394,11 +414,11 @@ boundedDiagnostic raw =
 
 -- | The lifecycle paths own these concrete handles directly.  Avoiding
 -- typed-process here prevents a hidden waiter from racing our bounded cleanup.
-spawnGitProcess :: FilePath -> FilePath -> Maybe [(String, String)] -> [String] -> IO (Handle, Handle, Handle, ProcessHandle)
-spawnGitProcess executable commandDirectory environment arguments = do
+spawnGitProcess :: GitClient -> FilePath -> Maybe [(String, String)] -> [String] -> IO (Handle, Handle, Handle, ProcessHandle)
+spawnGitProcess client@(GitClient executable) commandDirectory environment arguments = do
   (maybeInput, maybeOutput, maybeErrors, handle) <-
     Process.createProcess
-      ( (Process.proc executable ("-C" : commandDirectory : arguments))
+      ( (Process.proc executable (["-C", commandDirectory] <> configOptions <> arguments))
           { env = environment,
             std_in = CreatePipe,
             std_out = CreatePipe,
@@ -410,17 +430,63 @@ spawnGitProcess executable commandDirectory environment arguments = do
     _ -> do
       _ <- terminateCapturedProcess handle
       throwIO (userError "Git process did not provide all requested pipes")
+  where
+    -- Some supported Git versions consult the index even during tree diffs.
+    -- An empty value disables FSMonitor on both hook and daemon versions.
+    configOptions = pinnedReadOptions client ["-c", "core.fsmonitor="]
 
-runGit :: GitClient -> FilePath -> Map String String -> Text -> [String] -> ByteString -> IO (Either GitError GitProcessResult)
-runGit (GitClient executable) commandDirectory environment operation arguments stdinBytes = do
+pinnedReadOptions :: GitClient -> [String] -> [String]
+pinnedReadOptions (GitExecutable _ PinnedReadGit) options = options
+pinnedReadOptions (GitExecutable _ OrdinaryGit) _ = []
+
+gitEnvironment :: GitClient -> Map String String -> IO [(String, String)]
+gitEnvironment (GitExecutable _ policy) environment = do
   inheritedEnvironment <- getEnvironment
   let keyIdentity key = if os == "mingw32" then map toUpper key else key
       -- Windows variable names are case insensitive. Collapse explicit aliases
       -- deterministically before overriding inheritance; Linux keys stay exact.
       selectedEnvironment = Map.elems (Map.fromList [(keyIdentity key, (key, value)) | (key, value) <- Map.toList environment])
-      selectedKeys = Set.fromList (map (keyIdentity . fst) selectedEnvironment)
-      effectiveEnvironment = selectedEnvironment <> filter (\(key, _) -> not (Set.member (keyIdentity key) selectedKeys)) inheritedEnvironment
-  spawned <- try @IOException (spawnGitProcess executable commandDirectory (Just effectiveEnvironment) arguments)
+      (required, excluded) = case policy of
+        OrdinaryGit -> ([], [])
+        PinnedReadGit -> (pinnedReadEnvironment, pinnedReadExcluded)
+      requiredKeys = Set.fromList (map fst required <> excluded)
+      overrides = required <> filter (not . (`Set.member` requiredKeys) . keyIdentity . fst) selectedEnvironment
+      selectedKeys = Set.fromList (map (keyIdentity . fst) overrides <> excluded)
+  pure $ overrides <> filter (not . (`Set.member` selectedKeys) . keyIdentity . fst) inheritedEnvironment
+
+-- Pin the repository and commit graph to actual local objects. In addition to
+-- the promisor guard, deny every transport on Git versions that can attempt a
+-- lazy fetch. Git tracing can open paths from either the environment or config.
+pinnedReadEnvironment :: [(String, String)]
+pinnedReadEnvironment =
+  [ ("GIT_NO_REPLACE_OBJECTS", "1"),
+    ("GIT_GRAFT_FILE", if os == "mingw32" then "NUL" else "/dev/null"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_OPTIONAL_LOCKS", "0")
+  ]
+    <> [(name, "0") | name <- traceVariables]
+  where
+    traceVariables =
+      [ "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
+        "GIT_TRACE_PACKET", "GIT_TRACE_PACK_ACCESS", "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_SETUP", "GIT_TRACE_SHALLOW", "GIT_TRACE_FSMONITOR",
+        "GIT_TRACE_REFS", "GIT_TRACE_CURL"
+      ]
+
+pinnedReadExcluded :: [String]
+pinnedReadExcluded =
+  [ "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE",
+    "GIT_CONFIG", "GIT_INDEX_FILE",
+    -- Git for Windows applies these after the caller supplies process pipes.
+    "GIT_REDIRECT_STDIN", "GIT_REDIRECT_STDOUT", "GIT_REDIRECT_STDERR"
+  ]
+
+runGit :: GitClient -> FilePath -> Map String String -> Text -> [String] -> ByteString -> IO (Either GitError GitProcessResult)
+runGit client@(GitClient executable) commandDirectory environment operation arguments stdinBytes = do
+  effectiveEnvironment <- gitEnvironment client environment
+  spawned <- try @IOException (spawnGitProcess client commandDirectory (Just effectiveEnvironment) arguments)
   case spawned of
     Left _ -> pure (Left (GitExecutableUnavailable executable))
     Right (stdinHandle, stdoutHandle, stderrHandle, stableHandle) -> mask $ \restore -> do
@@ -723,6 +789,7 @@ historyTreeDeltasAt repository allowPathSelection nodes configRoot roots =
                   "-z",
                   "--pretty=tformat:%x1e%H"
                 ]
+                  <> pinnedReadOptions (repositoryClient repository) ["--ignore-submodules=none"]
                   <> if null pathspecs then [] else "--" : pathspecs
           groupResults <- traverse (runHistoryDeltaGroup arguments) (groupHistoryTreeDeltaEdges semanticNodes)
           pure $ do
@@ -786,9 +853,10 @@ historyPathRelevantNodes repository nodes roots = do
         [ "--literal-pathspecs",
           "rev-list",
           "--full-history",
-          "--topo-order",
-          Text.unpack (gitOidText target)
+          "--topo-order"
         ]
+          <> pinnedReadOptions (repositoryClient repository) ["--ignore-submodules=none"]
+          <> [Text.unpack (gitOidText target)]
           <> if null pathspecs then [] else "--" : pathspecs
   result <- runRepository repository "history path selection" arguments BS.empty
   pure $ do
@@ -998,6 +1066,43 @@ runRepository repository = runRepositoryWithEnvironment repository Map.empty
 runRepositoryWithEnvironment :: Repository -> Map String String -> Text -> [String] -> ByteString -> IO (Either GitError GitProcessResult)
 runRepositoryWithEnvironment repository environment =
   runGit (repositoryClient repository) (repositoryCommandDirectory repository) environment
+
+-- | Git 2.31 can lazily fetch missing objects without a portable opt-out.
+-- Admit object reads only after excluding promisor configuration and packs.
+rejectPromisorRepository :: Text -> Repository -> IO (Either Text ())
+rejectPromisorRepository purpose repository = do
+  config <- runRepository repository (purpose <> " promisor configuration")
+    ["config", "--includes", "--null", "--name-only", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"] BS.empty
+  case config of
+    Left err -> pure (Left (unavailable "promisor configuration" <> ": " <> Text.pack (show err)))
+    Right result
+      | processExitCode result == ExitFailure 1 && BS.null (processStdout result) -> checkMarkers
+      | processExitCode result == ExitSuccess -> pure (Left (purpose <> " is unavailable for partial-clone or promisor repositories"))
+      | otherwise -> pure (Left (unavailable "promisor configuration"))
+  where
+    unavailable subject = "cannot inspect " <> purpose <> " " <> subject
+    checkMarkers = do
+      resolved <- runRepository repository (purpose <> " object directory") ["rev-parse", "--path-format=absolute", "--git-path", "objects/pack"] BS.empty
+      case resolved of
+        Left err -> pure (Left (Text.pack (show err)))
+        Right result
+          | processExitCode result /= ExitSuccess -> pure (Left (unavailable "object directory"))
+          | otherwise -> case decodeGitPathOutput (processStdout result) of
+              Left _ -> pure (Left ("invalid " <> purpose <> " object directory"))
+              Right path -> checkPackDirectory path
+    checkPackDirectory path = do
+      inventory <- try @IOException (getDirectoryContents path) >>= \case
+        Left err | isDoesNotExistError err -> do
+          parent <- try @IOException (getDirectoryContents (takeDirectory path))
+          pure $ case parent of
+            Right names | "pack" `notElem` names -> Right []
+            _ -> Left err
+        result -> pure result
+      pure $ case inventory of
+        Left err -> Left (unavailable "promisor packs" <> ": " <> Text.pack (show err))
+        Right names
+          | any (".promisor" `isSuffixOf`) names -> Left (purpose <> " is unavailable for promisor object packs")
+          | otherwise -> Right ()
 
 listTreeEntriesAt :: Repository -> GitOid -> [RepoPath] -> IO (Either GitError [GitTreeEntry])
 listTreeEntriesAt repository revision roots = do
@@ -2141,8 +2246,11 @@ validateObjectInfoBatchTrailing trailing
 
 withGitPipes :: Repository -> Text -> [String] -> (Handle -> Handle -> PipelineCleanupRegistry -> IO (Either GitError value)) -> IO (Either GitError value)
 withGitPipes repository operation arguments interaction = mask $ \restore -> do
-  let GitClient executable = repositoryClient repository
-  spawned <- try @IOException (spawnGitProcess executable (repositoryCommandDirectory repository) Nothing arguments)
+  let client@(GitClient executable) = repositoryClient repository
+  environment <- case client of
+    GitExecutable _ OrdinaryGit -> pure Nothing
+    GitExecutable _ PinnedReadGit -> Just <$> gitEnvironment client Map.empty
+  spawned <- try @IOException (spawnGitProcess client (repositoryCommandDirectory repository) environment arguments)
   case spawned of
     Left _ -> pure (Left (GitExecutableUnavailable executable))
     Right (stdinHandle, stdoutHandle, stderrHandle, stableHandle) -> do

@@ -312,6 +312,7 @@ unsupportedCliDispatchDependencies =
     , cliRunCompare = \_ _ -> error "compare service must not be selected"
     , cliRunHistory = \_ _ -> error "history service must not be selected"
     , cliRunSearch = \_ _ -> error "search service must not be selected"
+    , cliRunDecisions = \_ _ -> error "decision read service must not be selected"
     , cliRunPrepareEmbeddings = \_ _ -> error "embedding preparation service must not be selected"
     , cliRunDomains = \_ _ -> error "domains service must not be selected"
     , cliRunRelevant = \_ _ -> error "relevant service must not be selected"
@@ -2049,9 +2050,18 @@ mutationCliContractTests =
               (T.isSuffixOf "\n" (renderedStdout rendered) && not (T.isSuffixOf "\n\n" (renderedStdout rendered)))
             assertBool "root help omits Next example" (not ("Next:" `T.isInfixOf` renderedStdout rendered))
             assertBool "root help retains repo placement" ("Place --repo PATH before the command" `T.isInfixOf` renderedStdout rendered)
-            for_ ["init", "create", "show", "history", "search", "domains", "relevant", "compare", "doctor", "compile", "amend", "scope", "domain", "obsolete", "reactivate", "web", "explore"] $ \name ->
+            for_ ["init", "create", "show", "history", "search", "decisions", "domains", "relevant", "compare", "doctor", "compile", "amend", "scope", "domain", "obsolete", "reactivate", "web", "explore"] $ \name ->
               assertBool ("missing command " <> name) (T.pack name `T.isInfixOf` renderedStdout rendered)
           Right _ -> assertFailure "top-level help unexpectedly parsed as command"
+        for_ [ ["decisions", "--repo-wide"],
+               ["decisions", "--at", "HEAD"],
+               ["decisions", "--at", "HEAD", "--repo-wide", "--file", "docs/guide.md"],
+               ["decisions", "--at", "HEAD", "--file", "src/**"],
+               ["decisions", "--at", "HEAD", "--repo-wide", "--page", "2"]
+             ] $ \arguments ->
+          case parseArguments arguments of
+            Left rendered -> renderedExitCode rendered @?= ExitFailure 2
+            Right _ -> assertFailure ("invalid decision-read arguments parsed: " <> show arguments)
         case parseArguments ["create", "--help"] of
           Left rendered -> do
             renderedExitCode rendered @?= ExitSuccess

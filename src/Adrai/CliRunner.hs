@@ -131,6 +131,15 @@ import Adrai.Scope (mkScopePattern, scopePatternErrorText, scopePatternText)
 import Adrai.Explorer.Interactive (interactiveSession)
 import Adrai.Service.Mutation (AmendResult (..), CreateResult (..), DomainChangeRequest (..), DomainChangeResult (..), InitResult (..), ObsoleteRequest (..), ObsoleteResult (..), ReactivateRequest (..), ReactivateResult (..), ScopeChangeRequest (..), ScopeChangeResult (..), amendCurrentAdrCommand, changeDomainCommand, changeScopeCommand, createAdrCommand, initCommand, obsoleteCommand, reactivateCommand)
 import qualified Adrai.Service.Mutation as Mutation
+import Adrai.Service.DecisionRead
+  ( DecisionReadFailure (..),
+    DecisionReadRequest (..),
+    DecisionReadResult,
+    DecisionReadScope (..),
+    decisionReadFailureJson,
+    decisionReadJson,
+    runDecisionRead,
+  )
 import Adrai.Service.Query
   ( CompareRequest (..),
     HistoryRequest (..),
@@ -245,6 +254,7 @@ import qualified Data.ByteString as ByteString
 import Data.Bifunctor (first)
 import Data.Char (isControl)
 import Data.List (isPrefixOf)
+import Data.List.NonEmpty (NonEmpty (..))
 import qualified Data.Map.Strict as Map
 import Data.Maybe (fromMaybe)
 import qualified Data.Scientific as Scientific
@@ -469,6 +479,7 @@ data CliCommand
   | CmdShow ShowCommand
   | CmdHistory HistoryCommand
   | CmdSearch SearchCommand
+  | CmdDecisions DecisionReadRequest
   | CmdPrepareEmbeddings PrepareEmbeddingsCommand
   | CmdDomains DomainsCommand
   | CmdRelevant RelevantCommand
@@ -503,6 +514,7 @@ parser =
      <> Opt.command "history" (commandInfoWithFooter (CmdHistory <$> historyParser) "show operation history" "Inspect how a decision evolved: adrai history ADR_ID. Omit ADR_ID for repository-wide history; use --at to select a revision. Keep historical detail out of decision prose unless essential to the rationale.")
      <> Opt.command "domains" (commandInfoWithFooter (CmdDomains <$> domainsParser) "browse domains with ADR counts" "Omit DOMAIN for top-level domains, or provide a domain to list its immediate children. Flat counts include each non-obsolete ADR once per domain and its descendants. Use --tree for every level; a requested parent becomes the tree root. Tree rows show exact assignments as domain D, followed by (N) only when N strictly descendant ADRs exist, without a result limit. --tree --json emits nested children and both counts. Search a subtree with adrai search --domain platform.storage --all; use --include-obsolete or --at REVISION consistently across both commands.")
      <> Opt.command "search" (commandInfoWithFooter (CmdSearch <$> searchParser) "search ADRs or list non-obsolete ADRs when QUERY is omitted or blank" "Browse non-obsolete ADRs at HEAD: adrai search --limit 1000. Use --page 2 for the next page. A blank query pages the full filtered corpus in ADR ID order. Ranked queries page a fixed retrieved result set; retrieval budgets do not depend on page or page size. Every text response ends with RETURNED of TOTAL results — Page CURRENT of PAGES. Add --include-obsolete to include obsolete decisions. Search text: adrai search database. Narrow by --domain using an exact assignment such as platform.storage; add --all to include dotted descendants. Repeat --domain to require all requested domains. Use --file to match applicability. Read matching decisions before authoring a concise standalone decision.")
+      <> Opt.command "decisions" (commandInfoWithFooter (CmdDecisions <$> decisionsParser) "read applicable ADR bodies at a pinned revision" "Choose --repo-wide for the ** scope, or repeat --file for concrete repository-relative paths. Output is JSON. Omit --limit for the full result. When paged, the next object carries the resolved commit and options for continuation.")
      <> Opt.command "relevant" (commandInfoWithFooter (CmdRelevant <$> relevantParser) "rank ADRs for a file" "Find applicable guidance before changing an implementation: adrai relevant src/Main.hs. Read the current worktree file by default, including untracked files, with HEAD as ADR context. Use --at for immutable revision content; --worktree explicitly selects the default. Maintain path applicability through --applies-to/applies_to or scope instead of embedding paths in decision prose.")
      <> Opt.command "prepare-embeddings" (commandInfoWithFooter (CmdPrepareEmbeddings <$> prepareEmbeddingsParser) "prepare resumable local TEI corpus embeddings for an exact revision" "Validated batches survive interruption. Repeat the command to resume. Local TEI must already be configured and running; this does not alter the service or user settings.")
      <> Opt.command "compare" (commandInfoWithFooter (CmdCompare <$> compareParser) "compare revisions" "Review decision changes between immutable revisions: adrai compare HEAD~1 HEAD. TO defaults to HEAD; --include-unchanged also shows stable decisions. Use this comparison for review; keep revision details out of decision prose unless essential.")
@@ -736,6 +748,22 @@ historyParser =
 resultPageParser :: Parser Integer
 resultPageParser = option auto (long "page" <> Opt.value 1 <> showDefault <> help "one-based result page")
 
+decisionsParser :: Parser DecisionReadRequest
+decisionsParser =
+  DecisionReadRequest
+    <$> strOption (long "at" <> metavar "REVISION" <> help "revision to resolve and pin")
+    <*> (flag' DecisionReadRepoWide (long "repo-wide" <> help "select ADRs with the canonical ** scope")
+          <|> (DecisionReadFiles <$> ((:|) <$> fileOption fileHelp <*> many (fileOption Opt.internal))))
+    <*> switch (long "include-obsolete" <> help "include obsolete decisions and their replacements")
+    <*> optional (flip PageRequest
+          <$> option (eitherReader (parsePageSize 1000)) (long "limit" <> metavar "N" <> help "results per page, 1-1000")
+          <*> resultPageParser)
+    <* optional (flag' () (long "json" <> help "output JSON (also the default)"))
+  where
+    fileOption modifiers = option (eitherReader (first show . mkRepoPath . Text.pack))
+      (long "file" <> metavar "PATH" <> modifiers)
+    fileHelp = help "match a concrete repository-relative path (repeatable)"
+
 parsePageSize :: Integer -> String -> Either String Int
 parsePageSize maximumSize raw = case reads raw :: [(Integer, String)] of
   [(value, "")] | value >= 1 && value <= maximumSize -> Right (fromInteger value)
@@ -892,6 +920,7 @@ dispatchWith dependencies invocation@(CliInvocation config command) = do
   enabled <- case command of
     CmdInit _ -> pure (Right ())
     CmdPreview (CmdInit _) -> pure (Right ())
+    CmdDecisions _ -> pure (Right ())
     _ -> cliCheckEnabled dependencies config command
   case enabled of
     Left failure -> renderFailure failure
@@ -990,6 +1019,14 @@ dispatchEnabled dependencies (CliInvocation config (CmdSearch command)) =
         Left failure -> renderFailure failure
         Right projection -> emitRendered (renderSearchOutcome command projection)
 
+dispatchEnabled dependencies (CliInvocation config (CmdDecisions request)) = do
+  result <- cliRunDecisions dependencies (configRepo config) request
+  emitRendered $ case result of
+    Left failure ->
+      let exitCode = case failure of DecisionReadConflict _ -> 3; _ -> 2
+      in CliRendered "" (renderCanonicalJson (decisionReadFailureJson failure)) (ExitFailure exitCode)
+    Right projection -> CliRendered (renderCanonicalJson (decisionReadJson projection)) "" ExitSuccess
+
 dispatchEnabled dependencies (CliInvocation config (CmdPrepareEmbeddings command)) = do
   result <- cliRunPrepareEmbeddings dependencies config (PrepareEmbeddingsRequest (prepareEmbeddingsAt command) (prepareEmbeddingsBudget command))
   case result of
@@ -1040,6 +1077,7 @@ data CliDispatchDependencies = CliDispatchDependencies
   , cliRunCompare :: ~(CliConfig -> CompareCommand -> IO (Either CliFailure CompareProjection))
   , cliRunHistory :: ~(CliConfig -> HistoryCommand -> IO (Either CliFailure HistoryProjection))
   , cliRunSearch :: ~(CliConfig -> SearchServiceRequest -> IO (Either CliFailure SearchProjection))
+  , cliRunDecisions :: ~(FilePath -> DecisionReadRequest -> IO (Either DecisionReadFailure DecisionReadResult))
   , cliRunPrepareEmbeddings :: ~(CliConfig -> PrepareEmbeddingsRequest -> IO (Either CliFailure PrepareEmbeddingsResult))
   , cliRunDomains :: ~(CliConfig -> DomainsRequest -> IO (Either CliFailure DomainsProjection))
   , cliRunRelevant :: ~(CliConfig -> RelevantRequest -> IO (Either CliFailure RelevantProjection))
@@ -1060,7 +1098,7 @@ data CliDispatchDependencies = CliDispatchDependencies
 
 productionCliDependencies :: CliDispatchDependencies
 productionCliDependencies =
-  CliDispatchDependencies checkProductionEnabled runProductionCompile runProductionDoctor runProductionShow runProductionCompare runProductionHistory runProductionSearch runProductionPrepareEmbeddings runProductionDomains runProductionRelevant materializeCreate materializeAmend materializeObsolete materializeReactivate materializeScope materializeDomain runProductionInit runProductionCreate runProductionAmend runProductionObsolete runProductionReactivate runProductionScope runProductionDomain
+  CliDispatchDependencies checkProductionEnabled runProductionCompile runProductionDoctor runProductionShow runProductionCompare runProductionHistory runProductionSearch runDecisionRead runProductionPrepareEmbeddings runProductionDomains runProductionRelevant materializeCreate materializeAmend materializeObsolete materializeReactivate materializeScope materializeDomain runProductionInit runProductionCreate runProductionAmend runProductionObsolete runProductionReactivate runProductionScope runProductionDomain
 
 -- Enablement belongs to the selected repository's current committed tree, not
 -- the worktree, index, requested historical revision, or parsed configuration.
